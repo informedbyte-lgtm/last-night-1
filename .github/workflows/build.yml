@@ -20,10 +20,12 @@ jobs:
           cp index.html www/
           cat > ads.js <<'EOF'
           (()=>{const C=window.Capacitor,A=C&&C.Plugins&&C.Plugins.AdMob;if(!A)return;
-          // Google's public TEST ad unit IDs
-          const ID={banner:'ca-app-pub-3940256099942544/6300978111',interstitial:'ca-app-pub-3940256099942544/1033173712',rewarded:'ca-app-pub-3940256099942544/5224354917'};
+          // Real ads. Never tap your own ads: the AdMob account can be banned.
+          const TEST=false;
+          const ID=TEST?{banner:'ca-app-pub-3940256099942544/6300978111',interstitial:'ca-app-pub-3940256099942544/1033173712',rewarded:'ca-app-pub-3940256099942544/5224354917'}
+            :{banner:'ca-app-pub-4014646232050840/9250131918',interstitial:'',rewarded:''};
           const ready={};let req=null,banner=false;
-          const load=async t=>{ready[t]=false;try{await A[t=='rewarded'?'prepareRewardVideoAd':'prepareInterstitial']({adId:ID[t],isTesting:true});ready[t]=true}catch(e){setTimeout(()=>load(t),30000)}};
+          const load=async t=>{ready[t]=false;if(!ID[t])return;try{await A[t=='rewarded'?'prepareRewardVideoAd':'prepareInterstitial']({adId:ID[t],isTesting:TEST});ready[t]=true}catch(e){setTimeout(()=>load(t),30000)}};
           const done=ok=>{if(req){onRewardResult(req,ok);req=null}};
           const pad=v=>document.getElementById('ui').style.marginBottom=v;
           A.addListener('onRewardedVideoAdReward',()=>done(true));
@@ -31,12 +33,14 @@ jobs:
           A.addListener('interstitialAdDismissed',()=>load('interstitial'));
           window.AndroidAds={
             isAvailable:t=>!!ready[t],
-            showBanner(){if(banner)return;banner=true;pad('60px');A.showBanner({adId:ID.banner,adSize:'BANNER',position:'BOTTOM_CENTER',isTesting:true}).catch(()=>{banner=false;pad('0')})},
+            showBanner(){if(banner)return;banner=true;pad('60px');A.showBanner({adId:ID.banner,adSize:'BANNER',position:'BOTTOM_CENTER',isTesting:TEST}).catch(()=>{banner=false;pad('0')})},
             hideBanner(){if(!banner)return;banner=false;pad('0');A.removeBanner().catch(()=>{})},
             showInterstitial(){ready.interstitial=false;A.showInterstitial().catch(()=>load('interstitial'))},
             showRewarded(id){req=id;ready.rewarded=false;A.showRewardVideoAd().catch(()=>{done(false);load('rewarded')})}
           };
-          A.initialize().then(()=>{load('rewarded');load('interstitial')});
+          A.initialize().then(async()=>{
+            try{const c=await A.requestConsentInfo();if(c.isConsentFormAvailable&&c.status==='REQUIRED')await A.showConsentForm()}catch(e){}
+            load('rewarded');load('interstitial')});
           })();
           EOF
           python3 -c "p='www/index.html';s=open(p).read();s=s.replace('</body>','<script>'+open('ads.js').read()+'</script></body>');open(p,'w').write(s)"
@@ -44,10 +48,23 @@ jobs:
           npm install @capacitor/core@8 @capacitor/cli@8 @capacitor/android@8 @capacitor-community/admob@8
           echo '{"appId":"com.lastnight.zombiesurvivor","appName":"Last Night","webDir":"www"}' > capacitor.config.json
           npx cap add android
-          python3 -c "p='android/app/src/main/AndroidManifest.xml';s=open(p).read();s=s.replace('</application>','<meta-data android:name=\"com.google.android.gms.ads.APPLICATION_ID\" android:value=\"ca-app-pub-3940256099942544~3347511713\"/></application>');open(p,'w').write(s)"
-      - name: Build APK
-        run: cd android && chmod +x gradlew && ./gradlew assembleDebug
+          python3 -c "p='android/app/src/main/AndroidManifest.xml';s=open(p).read();s=s.replace('</application>','<meta-data android:name=\"com.google.android.gms.ads.APPLICATION_ID\" android:value=\"ca-app-pub-4014646232050840~5755338527\"/></application>');open(p,'w').write(s)"
+      - name: Build signed APK
+        env:
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          test ${#KEY_PASSWORD} -ge 6 || { echo "Add a KEY_PASSWORD secret (6+ characters)"; exit 1; }
+          mkdir out
+          if [ ! -f release.keystore ]; then
+            keytool -genkeypair -keystore release.keystore -alias lastnight -keyalg RSA -keysize 2048 -validity 10000 -storepass "$KEY_PASSWORD" -keypass "$KEY_PASSWORD" -dname "CN=Last Night"
+            cp release.keystore out/
+          fi
+          sed -i "s/versionCode 1$/versionCode ${{ github.run_number }}/" android/app/build.gradle
+          (cd android && chmod +x gradlew && ./gradlew assembleRelease)
+          BT=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)
+          $BT/zipalign -f -p 4 android/app/build/outputs/apk/release/app-release-unsigned.apk aligned.apk
+          $BT/apksigner sign --ks release.keystore --ks-key-alias lastnight --ks-pass env:KEY_PASSWORD --out out/last-night.apk aligned.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: last-night-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          name: last-night-release
+          path: out/
